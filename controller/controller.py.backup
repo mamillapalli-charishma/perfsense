@@ -1,0 +1,650 @@
+
+"""
+PerfSense: Smart OS Monitoring and Auto-Healing
+
+Hybrid ML anomaly detection + CPU-specific auto-healing.
+ML anomalies are reported but never independently trigger throttling.
+Processes are restored to their original cgroups.
+"""
+
+import os
+import sys
+import time
+import urllib.request
+from collections import deque
+
+import joblib
+import pandas as pd
+import psutil
+
+
+# ---------------- CONFIGURATION ----------------
+
+CG = "/sys/fs/cgroup/perfsense_ctl"
+CG_ROOT = "/sys/fs/cgroup"
+
+METRICS_URL = "http://localhost:9100/metrics"
+
+HOT_PCT = 80.0
+HOT_SECONDS = 3
+
+# 20% of one CPU core
+LIMIT = "20000 100000"
+
+PROTECTED = {
+    "systemd", "init", "sshd", "bash", "sh", "sudo",
+    "python", "python3", "node", "perfsense-agent",
+    "wsl", "wslservice", "login"
+}
+
+DRY = "--dry-run" in sys.argv
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODEL_PATH = os.path.join(
+    BASE_DIR, "..", "ml", "hybrid_model.pkl"
+)
+
+if not os.path.exists(MODEL_PATH):
+    sys.exit("Hybrid model missing. Run ml/train_hybrid.py first.")
+
+
+# ---------------- LOAD ML MODEL ----------------
+
+bundle = joblib.load(MODEL_PATH)
+
+model = bundle["model"]
+scaler = bundle["scaler"]
+limits = bundle["limits"]
+
+FEATURES = bundle["features"]
+RULE_FEATURES = bundle["rule_features"]
+CONSECUTIVE = bundle["consecutive"]
+
+print("Hybrid ML model loaded successfully.", flush=True)
+
+
+# ---------------- METRIC MAPPING ----------------
+
+METRIC_MAP = {
+    "perfsense_cpu_percent": "cpu_pct",
+    "perfsense_mem_percent": "mem_pct",
+    "perfsense_ctx_switches_per_sec": "ctx_per_sec",
+    "perfsense_page_faults_per_sec": "pgfault_per_sec",
+    "perfsense_major_faults_per_sec": "majfault_per_sec",
+    "perfsense_load1": "load1",
+    "perfsense_psi_cpu_avg10": "psi_cpu",
+    "perfsense_psi_memory_avg10": "psi_mem",
+    "perfsense_psi_io_avg10": "psi_io",
+    "perfsense_disk_read_kbps": "disk_read_kbps",
+    "perfsense_disk_write_kbps": "disk_write_kbps",
+}
+
+model_history = deque(maxlen=CONSECUTIVE)
+rule_history = deque(maxlen=CONSECUTIVE)
+
+# PID -> original cgroup path
+original_cgroups = {}
+
+
+# ---------------- LOGGING ----------------
+
+def log(message):
+    print(time.strftime("%H:%M:%S"), message, flush=True)
+
+
+# ---------------- READ LIVE METRICS ----------------
+
+def read_live_metrics():
+
+    request = urllib.request.Request(
+        METRICS_URL,
+        headers={"User-Agent": "PerfSense-Controller"}
+    )
+
+    with urllib.request.urlopen(request, timeout=3) as response:
+        content = response.read().decode("utf-8")
+
+    values = {}
+
+    for line in content.splitlines():
+
+        if not line or line.startswith("#"):
+            continue
+
+        parts = line.split()
+
+        if len(parts) < 2:
+            continue
+
+        metric_name = parts[0]
+
+        if metric_name in METRIC_MAP:
+            values[METRIC_MAP[metric_name]] = float(parts[1])
+
+    missing = set(FEATURES) - set(values)
+
+    if missing:
+        raise ValueError(
+            "Missing metrics: " + ", ".join(sorted(missing))
+        )
+
+    return pd.DataFrame(
+        [[values[f] for f in FEATURES]],
+        columns=FEATURES
+    )
+
+
+# ---------------- HYBRID ANOMALY DETECTION ----------------
+
+def check_anomaly():
+
+    df = read_live_metrics()
+
+    prediction = model.predict(
+        scaler.transform(df)
+    )[0]
+
+    model_anomaly = prediction == -1
+
+    rule_anomaly = any(
+        float(df.iloc[0][feature]) > limits[feature]
+        for feature in RULE_FEATURES
+    )
+
+    model_history.append(model_anomaly)
+    rule_history.append(rule_anomaly)
+
+    model_alarm = (
+        len(model_history) == CONSECUTIVE
+        and all(model_history)
+    )
+
+    rule_alarm = (
+        len(rule_history) == CONSECUTIVE
+        and all(rule_history)
+    )
+
+    return (
+        model_alarm or rule_alarm,
+        df.iloc[0].to_dict()
+    )
+
+
+# ---------------- PROCESS MONITORING ----------------
+
+def top_process():
+
+    best_cpu = 0.0
+    best_name = ""
+
+    my_pid = os.getpid()
+
+    for process in psutil.process_iter(["pid", "name"]):
+
+        try:
+            pid = process.info["pid"]
+            name = process.info["name"] or ""
+
+            if pid == my_pid or name in PROTECTED:
+                continue
+
+            cpu = process.cpu_percent(None)
+
+            if cpu > best_cpu:
+                best_cpu = cpu
+                best_name = name
+
+        except (psutil.Error, OSError):
+            continue
+
+    return best_cpu, best_name
+
+
+def pids_named(name):
+
+    result = []
+
+    for process in psutil.process_iter(["pid", "name"]):
+
+        try:
+            if process.info["name"] == name:
+                result.append(process.info["pid"])
+
+        except (psutil.Error, OSError):
+            continue
+
+    return result
+
+
+# ---------------- CGROUP HELPERS ----------------
+
+def read_cgroup_path(pid):
+
+    try:
+        with open(f"/proc/{pid}/cgroup") as file:
+
+            for line in file:
+
+                parts = line.strip().split(":", 2)
+
+                if len(parts) == 3 and parts[0] == "0":
+                    return parts[2]
+
+    except (OSError, ProcessLookupError):
+        return None
+
+    return None
+
+
+def read_parent_pid(pid):
+
+    try:
+        with open(f"/proc/{pid}/status") as file:
+
+            for line in file:
+
+                if line.startswith("PPid:"):
+                    return int(line.split()[1])
+
+    except (OSError, ValueError):
+        return None
+
+    return None
+
+
+def original_cgroup_for(pid):
+
+    # Return an already recorded original location.
+    if pid in original_cgroups:
+        return original_cgroups[pid]
+
+    current = read_cgroup_path(pid)
+
+    if current is None:
+        return None
+
+    # A newly created child can inherit the PerfSense cgroup.
+    # Use its parent's recorded original location.
+    if current == "/perfsense_ctl":
+
+        parent = read_parent_pid(pid)
+
+        if parent in original_cgroups:
+            return original_cgroups[parent]
+
+        return None
+
+    return current
+
+
+def write(path, value):
+
+    if DRY:
+        log(f"(dry-run) would write '{value}' to {path}")
+        return True
+
+    try:
+        with open(path, "w") as file:
+            file.write(value)
+
+        return True
+
+    except OSError as error:
+        log(f"Could not write to {path}: {error}")
+        return False
+
+
+# ---------------- CGROUP OPERATIONS ----------------
+
+def move_pid_into_cgroup(pid):
+
+    if DRY:
+        return write(f"{CG}/cgroup.procs", str(pid))
+
+    current = read_cgroup_path(pid)
+
+    if current == "/perfsense_ctl":
+        return True
+
+    original = original_cgroup_for(pid)
+
+    if not original or original == "/":
+        log(f"Cannot determine safe original cgroup for PID {pid}.")
+        return False
+
+    target = os.path.normpath(
+        os.path.join(CG_ROOT, original.lstrip("/"))
+    )
+
+    if not target.startswith(CG_ROOT + "/"):
+        log(f"Unsafe original cgroup path for PID {pid}.")
+        return False
+
+    if not os.path.isdir(target):
+        log(
+            f"Original cgroup for PID {pid} no longer exists: "
+            f"{target}"
+        )
+        return False
+
+    original_cgroups[pid] = original
+
+    if write(f"{CG}/cgroup.procs", str(pid)):
+        return True
+
+    original_cgroups.pop(pid, None)
+    return False
+
+
+def throttle(name):
+
+    if not DRY:
+
+        try:
+            os.makedirs(CG, exist_ok=True)
+
+        except OSError as error:
+            log(f"Cannot create PerfSense cgroup: {error}")
+            return 0
+
+    if not write(f"{CG}/cpu.max", LIMIT):
+        return 0
+
+    moved = 0
+
+    for pid in pids_named(name):
+
+        if move_pid_into_cgroup(pid):
+            moved += 1
+
+    return moved
+
+
+def group_usage():
+
+    try:
+        with open(f"{CG}/cpu.stat") as file:
+
+            for line in file:
+
+                if line.startswith("usage_usec"):
+                    return int(line.split()[1])
+
+    except OSError:
+        pass
+
+    return None
+
+
+def release():
+
+    """Restore processes to their recorded original cgroups."""
+
+    if DRY or not os.path.isdir(CG):
+        return
+
+    try:
+
+        with open(f"{CG}/cgroup.procs") as file:
+            pids = file.read().split()
+
+    except OSError as error:
+        log(f"Could not read PerfSense cgroup: {error}")
+        return
+
+    failed = []
+
+    for pid_text in pids:
+
+        pid = int(pid_text)
+
+        original = original_cgroup_for(pid)
+
+        if not original or original == "/":
+            log(
+                f"Cannot safely restore PID {pid}: "
+                "original cgroup is unknown."
+            )
+            failed.append(pid)
+            continue
+
+        target = os.path.normpath(
+            os.path.join(CG_ROOT, original.lstrip("/"))
+        )
+
+        if not target.startswith(CG_ROOT + "/"):
+            failed.append(pid)
+            continue
+
+        if not os.path.isdir(target):
+            log(
+                f"Cannot restore PID {pid}; original cgroup "
+                f"does not exist: {target}"
+            )
+            failed.append(pid)
+            continue
+
+        if not write(f"{target}/cgroup.procs", str(pid)):
+            failed.append(pid)
+
+    try:
+
+        with open(f"{CG}/cgroup.procs") as file:
+            remaining = file.read().split()
+
+        if remaining:
+            log(
+                "Cleanup postponed. Processes remain in "
+                f"PerfSense cgroup: {', '.join(remaining)}"
+            )
+            return
+
+        os.rmdir(CG)
+        original_cgroups.clear()
+        log("Processes restored and PerfSense cgroup removed.")
+
+    except OSError as error:
+        log(f"Cleanup note: {error}")
+
+
+# ---------------- MAIN CONTROLLER ----------------
+
+def main():
+
+    if not DRY and os.geteuid() != 0:
+        sys.exit("Please run with sudo or use --dry-run.")
+
+    log("PerfSense hybrid auto-healing controller started.")
+    log(f"CPU threshold: {HOT_PCT}% for {HOT_SECONDS} seconds.")
+    log("ML anomalies are monitored separately from CPU healing.")
+    log("Waiting for live metrics and anomaly detection...")
+
+    hot = 0
+    hot_name = ""
+
+    throttled = ""
+
+    tick = 0
+    last_use = None
+    last_t = 0.0
+
+    ml_alarm_active = False
+    last_metric_error = None
+
+    psutil.cpu_percent(None)
+
+    try:
+
+        while True:
+
+            time.sleep(1)
+
+            # ML detects and reports anomalies.
+            # It never independently triggers throttling.
+
+            try:
+
+                hybrid_alarm, metrics = check_anomaly()
+                last_metric_error = None
+
+            except Exception as error:
+
+                hybrid_alarm = False
+
+                if str(error) != last_metric_error:
+                    log(f"ML metrics unavailable: {error}")
+                    last_metric_error = str(error)
+
+            if hybrid_alarm and not ml_alarm_active:
+
+                log(
+                    "ML ANOMALY: Hybrid detector identified "
+                    "persistent abnormal system behaviour. "
+                    "No process throttling triggered by ML."
+                )
+
+            ml_alarm_active = hybrid_alarm
+
+            # Find the busiest unprotected process.
+            cpu, name = top_process()
+
+            # Monitor an already throttled process group.
+            if throttled:
+
+                # Move newly created processes of the same name
+                # into the group while preserving their origins.
+                for pid in pids_named(throttled):
+                    move_pid_into_cgroup(pid)
+
+                if not pids_named(throttled):
+
+                    log(
+                        f"RECOVERED: '{throttled}' finished. "
+                        "Restoring original cgroups."
+                    )
+
+                    release()
+
+                    throttled = ""
+                    hot = 0
+                    hot_name = ""
+                    tick = 0
+
+                    continue
+
+                tick += 1
+
+                use = group_usage()
+                now = time.time()
+
+                if tick % 5 == 0:
+
+                    if use is not None and last_use is not None:
+
+                        elapsed = now - last_t
+
+                        if elapsed > 0:
+
+                            percentage = (
+                                (use - last_use)
+                                / (elapsed * 10000)
+                            )
+
+                            log(
+                                f"Throttled group CPU usage: "
+                                f"{percentage:.0f}% of one core."
+                            )
+
+                    last_use = use
+                    last_t = now
+
+                continue
+
+            # CPU-specific overload detection only.
+            cpu_hot = cpu > HOT_PCT and name != ""
+
+            if cpu_hot and (
+                name == hot_name or hot == 0
+            ):
+
+                hot += 1
+                hot_name = name
+
+            elif cpu_hot:
+
+                hot = 1
+                hot_name = name
+
+            else:
+
+                hot = 0
+                hot_name = ""
+
+            # Only sustained CPU overload can trigger healing.
+            if hot >= HOT_SECONDS:
+
+                moved = throttle(name)
+
+                if moved > 0:
+
+                    log(
+                        f"AUTO-HEALING: '{name}' identified by "
+                        f"CPU overload. CPU: {cpu:.1f}%. "
+                        f"Throttled {moved} process(es) to 20%."
+                    )
+
+                    throttled = name
+
+                    hot = 0
+                    hot_name = ""
+
+                    tick = 0
+                    last_use = group_usage()
+                    last_t = time.time()
+
+                else:
+
+                    log(
+                        f"Unable to throttle '{name}'. "
+                        "Check cgroup permissions and controller availability."
+                    )
+
+                    hot = 0
+                    hot_name = ""
+
+    except KeyboardInterrupt:
+
+        log("Stopping controller...")
+
+    finally:
+
+        release()
+        log("Controller stopped.")
+
+
+if __name__ == "__main__":
+    main()
+PROTECTED = {
+    # Core system processes
+    "systemd", "init", "sshd", "bash", "sh",
+    "sudo", "login",
+
+    # Python and application services
+    "python", "python3", "node",
+    "perfsense-agent",
+
+    # Docker infrastructure
+    "dockerd",
+    "containerd",
+    "containerd-shim",
+    "containerd-shim-runc-v2",
+    "docker-proxy",
+
+    # Monitoring services
+    "grafana",
+    "prometheus",
+
+    # WSL services
+    "wsl",
+    "wslservice"
+}

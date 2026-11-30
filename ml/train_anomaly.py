@@ -51,7 +51,7 @@ print(f"{'normal (test)':<14}{len(held_out_normal):>9}{100 * anomaly_rate(held_o
 
 for path in sorted(glob.glob(os.path.join(DATA_DIR, "*.csv"))):
     name = os.path.splitext(os.path.basename(path))[0]
-    if name == "normal":
-        continue
-    df = pd.read_csv(path)
+    if name in ("normal", "normal_busy"):
+       continue
+    df = pd.read_csv(path, usecols=FEATURES)
     print(f"{name:<14}{len(df):>9}{100 * anomaly_rate(df):>11.1f}%   <- detection rate, want HIGH")
