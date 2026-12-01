@@ -34,7 +34,7 @@ CG = os.path.join(CG_ROOT, "perfsense_ctl")
 
 METRICS_URL = "http://localhost:9100/metrics"
 
-HOT_PCT = 80.0
+HOT_PCT = float(os.environ.get("PERFSENSE_HOT_PCT", "80"))
 HOT_SECONDS = 3
 
 # 20% of one CPU core
